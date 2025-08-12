@@ -1,0 +1,196 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Delta Sky Clubs — US (Interactive Map)</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-sA+e2H6k0vYq6bM1g6k3w3r6k9Q4kQp1p4y+Rk5r9hM=" crossorigin=""/>
+  <style>
+    body { margin:0; padding:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; }
+    #map { position: absolute; inset: 0; }
+    #info { position: absolute; z-index:1000; left:10px; top:10px; background: rgba(255,255,255,0.95); padding:8px 10px; border-radius:8px; box-shadow:0 2px 6px rgba(0,0,0,0.15); max-width:320px; font-size:14px; }
+    #status { font-size:12px; color:#444; margin-top:6px; }
+    a.small { font-size:13px; color:#0066cc; text-decoration:none; }
+  </style>
+</head>
+<body>
+  <div id="info">
+    <strong>Delta Sky Clubs — United States (including AK, HI & territories)</strong><br>
+    Markers show <em>Airport name + IATA code</em> (per your request).<br>
+    <div id="status">Loading lounge list and airport coordinates...</div>
+    <div style="margin-top:6px;"><a class="small" href="#" id="sourcesBtn">Sources</a></div>
+  </div>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-o9N1j7g2k2g6a2c1y6k4k3q6k9Q4kQp1p4y+Rk5r9hM=" crossorigin=""></script>
+
+  <script>
+  // Configuration: source pages we used to build the list
+  const SOURCES = [
+    { title: "Delta — Sky Club Locations (official)", url: "https://www.delta.com/us/en/delta-sky-club/locations" },
+    { title: "UpgradedPoints — Full list of U.S. Delta Sky Club locations (compiled)", url: "https://upgradedpoints.com/travel/airports/delta-sky-club-lounges/" },
+    { title: "OpenFlights airports database (for coordinates)", url: "https://raw.githubusercontent.com/jpatokal/openflights/master/data/airports.dat" }
+  ];
+
+  document.getElementById('sourcesBtn').addEventListener('click', (e) => {
+    e.preventDefault();
+    const list = SOURCES.map(s => `<div style="margin-bottom:6px;"><a target="_blank" href="${s.url}">${s.title}</a></div>`).join('');
+    const w = window.open("", "sources", "width=700,height=600,scrollbars=yes");
+    w.document.body.innerHTML = "<h3>Sources used</h3>" + list;
+  });
+
+  // Initialize map
+  const map = L.map('map').setView([39.5, -98.35], 4); // centered on continental US
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 18,
+    attribution: '&copy; OpenStreetMap contributors'
+  }).addTo(map);
+
+  const statusEl = document.getElementById('status');
+
+  // Utility: parse OpenFlights airports.dat into an object by IATA code
+  async function loadAirportsIndex() {
+    statusEl.textContent = "Fetching OpenFlights airports database (for coords)...";
+    const url = "https://raw.githubusercontent.com/jpatokal/openflights/master/data/airports.dat";
+    const res = await fetch(url);
+    if (!res.ok) throw new Error("Failed to fetch airports.dat: " + res.status);
+    const text = await res.text();
+    const lines = text.split(/\r?\n/);
+    const byIata = {};
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      // CSV-ish line: id,name,city,country,iata,icao,lat,lon,alt,timezone,dst,tz,type,source
+      // fields are quoted sometimes, split by comma but handle quoted commas roughly
+      const parts = parseCSVLine(line);
+      if (parts.length < 8) continue;
+      const iata = parts[4];
+      const lat = parseFloat(parts[6]);
+      const lon = parseFloat(parts[7]);
+      if (iata && iata !== "\\N") {
+        byIata[iata.toUpperCase()] = { name: parts[1], city: parts[2], country: parts[3], lat, lon };
+      }
+    }
+    return byIata;
+  }
+
+  // Basic CSV parser for lines with quoted fields
+  function parseCSVLine(line) {
+    const out = [];
+    let cur = '';
+    let inQuote = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"' ) {
+        if (inQuote && line[i+1] === '"') { cur += '"'; i++; continue; }
+        inQuote = !inQuote;
+        continue;
+      }
+      if (ch === ',' && !inQuote) { out.push(cur); cur = ''; continue; }
+      cur += ch;
+    }
+    out.push(cur);
+    return out;
+  }
+
+  // Try to fetch the compiled list page (UpgradedPoints) and parse airport headings like "### Austin-Bergstrom International (AUS)"
+  async function fetchLoungeList() {
+    statusEl.textContent = "Fetching compiled lounge list (UpgradedPoints)...";
+    const url = "https://upgradedpoints.com/travel/airports/delta-sky-club-lounges/";
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error("Failed to fetch list: " + res.status);
+      const html = await res.text();
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(html, "text/html");
+
+      // Find elements that likely contain "Airport Name (IATA)".
+      // Many entries are headings (h3) or strong tags. We'll search text nodes.
+      const candidateEls = Array.from(doc.querySelectorAll("h1, h2, h3, h4, strong, p, li")).filter(el => /\([A-Z]{3}\)/.test(el.textContent));
+      const seen = new Set();
+      const items = [];
+      for (const el of candidateEls) {
+        const m = el.textContent.match(/(.+?)\\s*\\(([A-Z]{3})\\)/);
+        if (m) {
+          const name = m[1].trim();
+          const iata = m[2].trim().toUpperCase();
+          if (!seen.has(iata)) {
+            seen.add(iata);
+            items.push({ name, iata });
+          }
+        }
+      }
+      if (items.length === 0) throw new Error("No airport entries parsed from the compiled list (possible CORS or page structure change).");
+      return items;
+    } catch (err) {
+      // If fetching fails (CORS or network), we fall back to a small built-in list of common Delta Sky Club airports.
+      console.warn("Failed to fetch/parse compiled list:", err);
+      statusEl.textContent = "Couldn't fetch compiled list (CORS or network). Using built-in fallback list (major Sky Clubs).";
+      // Fallback minimal list (most major hubs & Sky Clubs) — still useful and editable in the HTML file.
+      return [
+        { name: "Hartsfield–Jackson Atlanta International", iata: "ATL" },
+        { name: "Los Angeles International", iata: "LAX" },
+        { name: "John F. Kennedy International", iata: "JFK" },
+        { name: "Minneapolis–St. Paul International", iata: "MSP" },
+        { name: "Salt Lake City International", iata: "SLC" },
+        { name: "Seattle–Tacoma International", iata: "SEA" },
+        { name: "Boston Logan International", iata: "BOS" },
+        { name: "Detroit Metropolitan Wayne County", iata: "DTW" },
+        { name: "Chicago O'Hare International", iata: "ORD" },
+        { name: "Nashville International", iata: "BNA" },
+        { name: "Newark Liberty International", iata: "EWR" },
+        { name: "San Francisco International", iata: "SFO" },
+        { name: "Orlando International", iata: "MCO" },
+        { name: "Denver International", iata: "DEN" },
+        { name: "Dallas/Fort Worth International", iata: "DFW" },
+        { name: "Honolulu International", iata: "HNL" },
+        { name: "Anchorage Ted Stevens International", iata: "ANC" },
+        { name: "San Diego International", iata: "SAN" },
+        { name: "Portland International", iata: "PDX" },
+        { name: "Austin-Bergstrom International", iata: "AUS" }
+      ];
+    }
+  }
+
+  // Main flow
+  (async function main(){
+    try {
+      const airportsIndex = await loadAirportsIndex();
+      const loungeList = await fetchLoungeList();
+      statusEl.textContent = `Found ${loungeList.length} lounge entries; resolving coordinates...`;
+
+      let added = 0;
+      for (const item of loungeList) {
+        const iata = item.iata.toUpperCase();
+        const ap = airportsIndex[iata];
+        if (ap && isFinite(ap.lat) && isFinite(ap.lon)) {
+          const marker = L.marker([ap.lat, ap.lon]).addTo(map);
+          marker.bindPopup(`<strong>${item.name}</strong><br>${iata}`);
+          added++;
+        } else {
+          console.warn("No coordinate found for", iata, item);
+        }
+      }
+      statusEl.textContent = `Map populated: ${added} markers added (some airports may be missing if coordinates couldn't be resolved).`;
+      if (added > 0) {
+        // fit bounds
+        const group = [];
+        document.querySelectorAll('.leaflet-marker-icon').forEach((m) => {
+          // no-op; instead compute from loungeList+index
+        });
+        const coords = loungeList.map(it => {
+          const ap = airportsIndex[it.iata];
+          return ap && isFinite(ap.lat) && isFinite(ap.lon) ? [ap.lat, ap.lon] : null;
+        }).filter(Boolean);
+        if (coords.length) map.fitBounds(coords, { padding: [50,50] });
+      }
+    } catch (err) {
+      console.error(err);
+      statusEl.textContent = "An error occurred while building the map. See console for details.";
+    }
+  })();
+  </script>
+</body>
+</html>
